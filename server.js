@@ -1,4 +1,4 @@
-// AntiSplit Update + Users Server — v3
+// AntiSplit Update + Users Server — v4
 // Só para o AntiSplit Engine. Sem comunidade, sem posts.
 // Funções:
 //   1. Update: GET /api/update/latest, GET /api/update/history, POST /api/admin/updates
@@ -7,6 +7,14 @@
 //   3. Mensagens do ADM: POST /api/admin/messages (para todos ou para 1 usuário),
 //      GET /api/messages?deviceFingerprint=... (o app busca na tela Update KS).
 //   4. ADM web: abra /admin no navegador (precisa do ADMIN_TOKEN).
+//
+// PERSISTÊNCIA (v4 — corrige o sumiço de dados no Render gratuito):
+// O disco do Render gratuito é efêmero: a cada redeploy/restart os arquivos
+// data/*.json são apagados, e é por isso que mensagens e atualizações somem.
+// Com DATABASE_URL configurado (PostgreSQL gratuito do Render), o servidor
+// espelha tudo no banco: ao ligar, carrega os dados do banco; a cada
+// mudança, grava no banco. Sem DATABASE_URL, continua só com os arquivos,
+// como antes — funciona, mas não sobrevive a restart/redeploy.
 //
 // Variáveis de ambiente no Render:
 //   ADMIN_TOKEN = senha longa só sua
@@ -17,6 +25,15 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+
+// PostgreSQL opcional — só é usado se DATABASE_URL estiver configurado.
+// O require fica em try/catch para o servidor continuar subindo mesmo
+// sem a lib instalada (modo só-arquivos).
+let Pool = null;
+try { Pool = require('pg').Pool; } catch (e) { Pool = null; }
+const pool = (Pool && process.env.DATABASE_URL)
+  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } })
+  : null;
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -47,6 +64,71 @@ function saveJson(file, list) {
   const tmp = file + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(list, null, 2));
   fs.renameSync(tmp, file);
+  // Espelha no Postgres quando configurado (não trava a resposta se falhar)
+  dbPersist().catch(function (e) { console.error('dbPersist falhou', e.message); });
+}
+
+// ===== PERSISTÊNCIA NO POSTGRES (v4) =====
+// Cada coleção vira uma tabela com (id TEXT PRIMARY KEY, data JSONB).
+// O objeto inteiro é guardado como JSON — sem mapear campo por campo.
+function dbTableFor(file) {
+  if (file === USERS_FILE) return 'antisplit_users';
+  if (file === UPDATES_FILE) return 'antisplit_updates';
+  return 'antisplit_messages';
+}
+function dbIdFor(file, item) {
+  if (file === USERS_FILE) return item.deviceFingerprint;
+  return item.id;
+}
+
+async function dbInit() {
+  if (!pool) { console.log('Sem DATABASE_URL: usando só arquivos data/*.json'); return; }
+  try {
+    await pool.query('CREATE TABLE IF NOT EXISTS antisplit_users (id TEXT PRIMARY KEY, data JSONB NOT NULL)');
+    await pool.query('CREATE TABLE IF NOT EXISTS antisplit_updates (id TEXT PRIMARY KEY, data JSONB NOT NULL)');
+    await pool.query('CREATE TABLE IF NOT EXISTS antisplit_messages (id TEXT PRIMARY KEY, data JSONB NOT NULL)');
+    // Carrega do banco; se o banco estiver vazio e os arquivos tiverem
+    // dados (primeira migração), sobe os arquivos para o banco.
+    for (const file of [USERS_FILE, UPDATES_FILE, MESSAGES_FILE]) {
+      const table = dbTableFor(file);
+      const res = await pool.query('SELECT data FROM ' + table);
+      if (res.rows.length > 0) {
+        const list = res.rows.map(r => r.data);
+        fs.writeFileSync(file, JSON.stringify(list, null, 2));
+        console.log('[DB] Carregados ' + list.length + ' registros de ' + table);
+      } else if (loadJson(file).length > 0) {
+        console.log('[DB] Banco vazio, subindo arquivos locais para ' + table);
+      }
+    }
+    await dbPersist();
+    console.log('[DB] Persistência Postgres ativa');
+  } catch (e) {
+    console.error('[DB] Falha ao iniciar Postgres, seguindo só com arquivos:', e.message);
+  }
+}
+
+async function dbPersist() {
+  if (!pool) return;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const file of [USERS_FILE, UPDATES_FILE, MESSAGES_FILE]) {
+      const table = dbTableFor(file);
+      const list = loadJson(file);
+      await client.query('DELETE FROM ' + table);
+      for (const item of list) {
+        const id = dbIdFor(file, item);
+        if (!id) continue;
+        await client.query('INSERT INTO ' + table + ' (id, data) VALUES ($1, $2)', [String(id), item]);
+      }
+    }
+    await client.query('COMMIT');
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (ignored) {}
+    throw e;
+  } finally {
+    client.release();
+  }
 }
 
 function loadUpdates() { return loadJson(UPDATES_FILE); }
@@ -132,7 +214,8 @@ app.get('/', (req, res) => {
   res.json({
     status: 'ONLINE',
     app: 'antisplit-engine',
-    server: 'antisplit-update-users-server v2',
+    server: 'antisplit-update-users-server v4',
+    database: pool ? 'postgres' : 'arquivos',
     users: users.length,
     online: users.filter(isOnline).length,
     blocked: users.filter(u => u.blocked).length,
@@ -474,7 +557,12 @@ app.get('/admin', (req, res) => {
   res.send(ADMIN_HTML);
 });
 
-app.listen(PORT, () => {
-  console.log('AntiSplit Update + Users Server v3 rodando na porta ' + PORT);
-  if (!ADMIN_TOKEN) console.log('AVISO: configure ADMIN_TOKEN nas variáveis de ambiente!');
+// Carrega os dados do Postgres antes de começar a responder, para
+// nenhuma mensagem/atualização se perder num restart.
+dbInit().catch(function (e) { console.error('[DB] dbInit falhou:', e.message); }).finally(function () {
+  app.listen(PORT, () => {
+    console.log('AntiSplit Update + Users Server v4 rodando na porta ' + PORT);
+    if (!ADMIN_TOKEN) console.log('AVISO: configure ADMIN_TOKEN nas variáveis de ambiente!');
+    if (!pool) console.log('AVISO: sem DATABASE_URL, os dados somem num redeploy/restart (disco efêmero).');
+  });
 });
