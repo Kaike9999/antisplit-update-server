@@ -1,1 +1,17 @@
-{"dependencies":{"cors":"^2.8.5","express":"^4.19.2"},"description":"Servidor de atualizações só para o AntiSplit Engine","engines":{"node":">=18"},"main":"server.js","name":"antisplit-update-server","scripts":{"start":"node server.js"},"version":"1.0.0"}
+{
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "pg": "^8.12.0"
+  },
+  "description": "Servidor de atualizações só para o AntiSplit Engine",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "antisplit-update-server",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "version": "1.0.0"
+}
