@@ -1,10 +1,12 @@
-// AntiSplit Update + Users Server — v2
-// Só para o AntiSplit Engine. Sem comunidade, sem posts, sem broadcast.
+// AntiSplit Update + Users Server — v3
+// Só para o AntiSplit Engine. Sem comunidade, sem posts.
 // Funções:
 //   1. Update: GET /api/update/latest, GET /api/update/history, POST /api/admin/updates
 //   2. Usuários: o app manda perfil + heartbeat, o servidor salva em data/users.json
 //      e o ADM vê quem está online, bloqueia ou remove o usuário.
-//   3. ADM web: abra /admin no navegador (precisa do ADMIN_TOKEN).
+//   3. Mensagens do ADM: POST /api/admin/messages (para todos ou para 1 usuário),
+//      GET /api/messages?deviceFingerprint=... (o app busca na tela Update KS).
+//   4. ADM web: abra /admin no navegador (precisa do ADMIN_TOKEN).
 //
 // Variáveis de ambiente no Render:
 //   ADMIN_TOKEN = senha longa só sua
@@ -29,6 +31,7 @@ if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const UPDATES_FILE = path.join(DATA_DIR, 'updates.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const MESSAGES_FILE = path.join(DATA_DIR, 'messages.json');
 
 function loadJson(file) {
   try {
@@ -50,6 +53,23 @@ function loadUpdates() { return loadJson(UPDATES_FILE); }
 function saveUpdates(list) { saveJson(UPDATES_FILE, list); }
 function loadUsers() { return loadJson(USERS_FILE); }
 function saveUsers(list) { saveJson(USERS_FILE, list); }
+function loadMessages() { return loadJson(MESSAGES_FILE); }
+function saveMessages(list) { saveJson(MESSAGES_FILE, list); }
+
+// Mensagem pública: target "all" = todos, ou um deviceFingerprint = só 1 usuário.
+// readBy guarda os fingerprints que já leram, para o app mostrar "não lida".
+function publicMessage(m, fp) {
+  return {
+    id: m.id,
+    title: m.title,
+    body: m.body,
+    type: m.type || 'info',
+    target: m.target,
+    targetName: m.targetName || '',
+    createdAt: m.createdAt || 0,
+    read: fp ? (m.readBy || []).indexOf(fp) >= 0 : false,
+  };
+}
 
 function isOnline(u) {
   return u.lastSeen && (Date.now() - u.lastSeen) < ONLINE_MS;
@@ -332,6 +352,86 @@ app.delete('/api/admin/users/:fp', requireAdmin, (req, res) => {
   res.json({ success: true, removed: publicUser(removed) });
 });
 
+// ===== MENSAGENS DO ADM =====
+// O app busca na tela Update KS: GET /api/messages?deviceFingerprint=antisplit-xxx
+// Devolve as mensagens para todos + as direcionadas a esse usuário, mais recentes primeiro.
+app.get('/api/messages', (req, res) => {
+  const fp = (req.query.deviceFingerprint || '').trim();
+  if (!fp) return res.status(400).json({ error: 'deviceFingerprint é obrigatório' });
+  const list = loadMessages()
+    .filter(m => m.target === 'all' || m.target === fp)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    .slice(0, 20)
+    .map(m => publicMessage(m, fp));
+  res.json({ success: true, messages: list, unread: list.filter(m => !m.read).length });
+});
+
+// Marcar como lida
+app.post('/api/messages/:id/read', (req, res) => {
+  const fp = ((req.body || {}).deviceFingerprint || '').trim();
+  if (!fp) return res.status(400).json({ error: 'deviceFingerprint é obrigatório' });
+  const messages = loadMessages();
+  const m = messages.find(x => x.id === req.params.id);
+  if (!m) return res.status(404).json({ error: 'Mensagem não encontrada' });
+  m.readBy = m.readBy || [];
+  if (m.readBy.indexOf(fp) < 0) m.readBy.push(fp);
+  saveMessages(messages);
+  res.json({ success: true });
+});
+
+// Criar mensagem — só com ADMIN_TOKEN
+// POST /api/admin/messages { title, body, target: "all" ou deviceFingerprint, type: "info"|"warning"|"important" }
+app.post('/api/admin/messages', requireAdmin, (req, res) => {
+  try {
+    const b = req.body || {};
+    if (!b.title || !b.body) {
+      return res.status(400).json({ error: 'title e body são obrigatórios' });
+    }
+    const target = (b.target || 'all').trim() || 'all';
+    let targetName = '';
+    if (target !== 'all') {
+      const user = loadUsers().find(u => u.deviceFingerprint === target);
+      if (!user) return res.status(404).json({ error: 'Usuário não encontrado para esse deviceFingerprint' });
+      targetName = (user.name || '') + ' (@' + (user.username || '') + ')';
+    }
+    const messages = loadMessages();
+    const m = {
+      id: crypto.randomUUID(),
+      title: String(b.title).slice(0, 120),
+      body: String(b.body).slice(0, 2000),
+      type: ['info', 'warning', 'important'].indexOf(b.type) >= 0 ? b.type : 'info',
+      target: target,
+      targetName: targetName,
+      readBy: [],
+      createdAt: Date.now(),
+    };
+    messages.push(m);
+    // Guarda no máximo as 50 mais recentes
+    const kept = messages.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 50);
+    saveMessages(kept);
+    console.log('[MSG] Para ' + (target === 'all' ? 'TODOS' : targetName) + ': ' + m.title);
+    res.json({ success: true, message: publicMessage(m, null) });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get('/api/admin/messages', requireAdmin, (req, res) => {
+  const list = loadMessages()
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    .map(m => publicMessage(m, null));
+  res.json({ success: true, total: list.length, messages: list });
+});
+
+app.delete('/api/admin/messages/:id', requireAdmin, (req, res) => {
+  const messages = loadMessages();
+  const idx = messages.findIndex(x => x.id === req.params.id);
+  if (idx < 0) return res.status(404).json({ error: 'Mensagem não encontrada' });
+  const removed = messages.splice(idx, 1)[0];
+  saveMessages(messages);
+  res.json({ success: true, removed: publicMessage(removed, null) });
+});
+
 // ===== PAINEL ADM WEB =====
 // O HTML do painel fica dentro do server.js para o deploy ser só 2 arquivos:
 // server.js + package.json. Abra /admin no navegador com o ADMIN_TOKEN.
@@ -349,7 +449,9 @@ const ADMIN_HTML = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8
   + '#msg{color:#FF9F0A;margin-bottom:12px;min-height:18px;font-size:14px}.empty{color:#8E8E93;text-align:center;padding:40px 0}'
   + '</style></head><body><h1>AntiSplit — Usuários</h1><p class="sub">Quem está usando o app, quem está online agora e quem está bloqueado.</p>'
   + '<div class="stats"><div class="stat"><b id="stTotal">0</b><span>Total</span></div><div class="stat"><b id="stOnline" style="color:#30D158">0</b><span>Online agora</span></div><div class="stat"><b id="stBlocked" style="color:#FF453A">0</b><span>Bloqueados</span></div></div>'
-  + '<div class="token-row"><input id="token" type="password" placeholder="ADMIN_TOKEN do Render"><button onclick="saveToken()">Entrar</button><button class="grey" onclick="loadUsers()">Atualizar</button></div><div id="msg"></div><div id="list"></div>'
+  + '<div class="token-row"><input id="token" type="password" placeholder="ADMIN_TOKEN do Render"><button onclick="saveToken()">Entrar</button><button class="grey" onclick="loadUsers()">Atualizar</button></div><div id="msg"></div>'
+  + '<div style="background:#1C1C1E;border:1px solid #38383A;border-radius:16px;padding:14px;margin-bottom:20px"><b>Enviar mensagem do ADM</b><div style="height:10px"></div><select id="msgTarget" style="width:100%;background:#2C2C2E;color:#fff;border:1px solid #38383A;border-radius:12px;padding:12px;font-size:15px;margin-bottom:8px"><option value="all">Todos os usuários</option></select><input id="msgTitle" placeholder="Título (ex: Atualização importante)" style="margin-bottom:8px"><textarea id="msgBody" placeholder="Mensagem..." style="width:100%;background:#1C1C1E;border:1px solid #38383A;color:#fff;border-radius:12px;padding:12px;font-size:15px;min-height:70px;margin-bottom:8px"></textarea><select id="msgType" style="width:100%;background:#2C2C2E;color:#fff;border:1px solid #38383A;border-radius:12px;padding:12px;font-size:15px;margin-bottom:8px"><option value="info">Aviso normal</option><option value="warning">Atenção</option><option value="important">Importante</option></select><button onclick="sendMessage()">Enviar mensagem</button><div id="msgSent" style="margin-top:12px"></div></div>'
+  + '<div id="list"></div>'
   + '<script>'
   + 'var token=localStorage.getItem("antisplit_admin_token")||"";document.getElementById("token").value=token;'
   + 'function saveToken(){token=document.getElementById("token").value.trim();localStorage.setItem("antisplit_admin_token",token);loadUsers();}'
@@ -357,10 +459,13 @@ const ADMIN_HTML = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8
   + 'function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}'
   + 'function timeAgo(ts){if(!ts)return "nunca";var s=Math.floor((Date.now()-ts)/1000);if(s<60)return "agora mesmo";if(s<3600)return Math.floor(s/60)+" min atrás";if(s<86400)return Math.floor(s/3600)+" h atrás";return Math.floor(s/86400)+" d atrás";}'
   + 'async function api(path,method){var r=await fetch(path,{method:method||"GET",headers:{"Authorization":"Bearer "+token}});var j=await r.json().catch(function(){return{}});if(!r.ok)throw new Error(j.error||("HTTP "+r.status));return j;}'
-  + 'async function loadUsers(){if(!token){msg("Digite o ADMIN_TOKEN para ver os usuários.");return;}msg("Carregando...");try{var d=await api("/api/admin/users");msg("");document.getElementById("stTotal").textContent=d.total;document.getElementById("stOnline").textContent=d.online;document.getElementById("stBlocked").textContent=d.blocked;var list=document.getElementById("list");if(!d.users.length){list.innerHTML="<div class=\\"empty\\">Nenhum usuário ainda.<br>Quando alguém abrir o app com perfil, aparece aqui.</div>";return;}list.innerHTML=d.users.map(function(u){var av=u.avatar?"<img class=\\"avatar\\" src=\\""+esc(u.avatar)+"\\">":"<div class=\\"avatar\\">"+esc((u.name||"?").charAt(0).toUpperCase())+"</div>";return "<div class=\\"card"+(u.blocked?" blocked":"")+"\\">"+av+"<div class=\\"info\\"><b>"+esc(u.name||"(sem nome)")+"</b> <span class=\\"u\\">@"+esc(u.username||"")+"</span><br><span class=\\"dot "+(u.online?"on":"off")+"\\"></span>"+(u.online?"Online agora":"Offline")+(u.blocked?" • <b style=\\"color:#FF453A\\">BLOQUEADO</b>":"")+"<div class=\\"meta\\">Versão: "+esc(u.appVersion||"-")+" • Visto: "+timeAgo(u.lastSeen)+"<br>"+esc(u.deviceFingerprint||"")+"</div></div><div class=\\"actions\\">"+(u.blocked?"<button class=\\"grey\\" onclick=\\"unblockUser(\\u0027"+esc(u.deviceFingerprint)+"\\u0027)\\">Desbloquear</button>":"<button class=\\"danger\\" onclick=\\"blockUser(\\u0027"+esc(u.deviceFingerprint)+"\\u0027)\\">Bloquear</button>")+"<button class=\\"grey\\" onclick=\\"removeUser(\\u0027"+esc(u.deviceFingerprint)+"\\u0027)\\">Remover</button></div></div>";}).join("");}catch(e){msg("Erro: "+e.message);}}'
+  + 'async function loadUsers(){if(!token){msg("Digite o ADMIN_TOKEN para ver os usuários.");return;}msg("Carregando...");try{var d=await api("/api/admin/users");msg("");document.getElementById("stTotal").textContent=d.total;document.getElementById("stOnline").textContent=d.online;document.getElementById("stBlocked").textContent=d.blocked;var sel=document.getElementById("msgTarget");var cur=sel.value;sel.innerHTML="<option value=\"all\">Todos os usuários</option>"+d.users.map(function(u){return "<option value=\""+esc(u.deviceFingerprint)+"\">"+esc(u.name||u.username||u.deviceFingerprint)+" (@"+esc(u.username||"")+")</option>";}).join("");if(cur)sel.value=cur;loadMessages();var list=document.getElementById("list");if(!d.users.length){list.innerHTML="<div class=\\"empty\\">Nenhum usuário ainda.<br>Quando alguém abrir o app com perfil, aparece aqui.</div>";return;}list.innerHTML=d.users.map(function(u){var av=u.avatar?"<img class=\\"avatar\\" src=\\""+esc(u.avatar)+"\\">":"<div class=\\"avatar\\">"+esc((u.name||"?").charAt(0).toUpperCase())+"</div>";return "<div class=\\"card"+(u.blocked?" blocked":"")+"\\">"+av+"<div class=\\"info\\"><b>"+esc(u.name||"(sem nome)")+"</b> <span class=\\"u\\">@"+esc(u.username||"")+"</span><br><span class=\\"dot "+(u.online?"on":"off")+"\\"></span>"+(u.online?"Online agora":"Offline")+(u.blocked?" • <b style=\\"color:#FF453A\\">BLOQUEADO</b>":"")+"<div class=\\"meta\\">Versão: "+esc(u.appVersion||"-")+" • Visto: "+timeAgo(u.lastSeen)+"<br>"+esc(u.deviceFingerprint||"")+"</div></div><div class=\\"actions\\">"+(u.blocked?"<button class=\\"grey\\" onclick=\\"unblockUser(\\u0027"+esc(u.deviceFingerprint)+"\\u0027)\\">Desbloquear</button>":"<button class=\\"danger\\" onclick=\\"blockUser(\\u0027"+esc(u.deviceFingerprint)+"\\u0027)\\">Bloquear</button>")+"<button class=\\"grey\\" onclick=\\"removeUser(\\u0027"+esc(u.deviceFingerprint)+"\\u0027)\\">Remover</button></div></div>";}).join("");}catch(e){msg("Erro: "+e.message);}}'
   + 'async function blockUser(fp){if(!confirm("Bloquear este usuário? Ele não vai mais conseguir usar o app."))return;try{await api("/api/admin/users/"+encodeURIComponent(fp)+"/block","POST");loadUsers();}catch(e){msg("Erro: "+e.message);}}'
   + 'async function unblockUser(fp){try{await api("/api/admin/users/"+encodeURIComponent(fp)+"/unblock","POST");loadUsers();}catch(e){msg("Erro: "+e.message);}}'
   + 'async function removeUser(fp){if(!confirm("Remover este usuário do banco de dados? Ele some da lista. Se abrir o app de novo, volta a aparecer."))return;try{await api("/api/admin/users/"+encodeURIComponent(fp),"DELETE");loadUsers();}catch(e){msg("Erro: "+e.message);}}'
+  + 'async function sendMessage(){var t=document.getElementById("msgTitle").value.trim();var b=document.getElementById("msgBody").value.trim();if(!t||!b){msg("Escreva o título e a mensagem.");return;}try{var r=await fetch("/api/admin/messages",{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+token},body:JSON.stringify({title:t,body:b,target:document.getElementById("msgTarget").value,type:document.getElementById("msgType").value})});var j=await r.json();if(!r.ok)throw new Error(j.error||("HTTP "+r.status));document.getElementById("msgTitle").value="";document.getElementById("msgBody").value="";msg("Mensagem enviada!");loadMessages();}catch(e){msg("Erro: "+e.message);}}'
+  + 'async function loadMessages(){try{var d=await api("/api/admin/messages");var el=document.getElementById("msgSent");if(!d.messages.length){el.innerHTML="<div class=\"empty\" style=\"padding:10px 0\">Nenhuma mensagem enviada ainda.</div>";return;}el.innerHTML="<b>Mensagens enviadas</b>"+d.messages.map(function(m){return "<div style=\"background:#2C2C2E;border-radius:12px;padding:10px;margin-top:8px\"><b>"+esc(m.title)+"</b><br><span style=\"color:#8E8E93;font-size:13px\">"+esc(m.body)+"</span><br><span style=\"color:#8E8E93;font-size:12px\">Para: "+(m.target==="all"?"Todos":esc(m.targetName||m.target))+" • "+timeAgo(m.createdAt)+"</span> <button class=\"grey\" style=\"padding:6px 10px;font-size:12px;float:right\" onclick=\"deleteMessage(\\u0027"+m.id+"\\u0027)\">Apagar</button></div>";}).join("");}catch(e){}}'
+  + 'async function deleteMessage(id){if(!confirm("Apagar esta mensagem? Ela some da tela de Update de todo mundo."))return;try{await api("/api/admin/messages/"+id,"DELETE");loadMessages();}catch(e){msg("Erro: "+e.message);}}'
   + 'if(token)loadUsers();setInterval(function(){if(token)loadUsers();},15000);'
   + '</' + 'script></body></html>';
 
@@ -370,6 +475,6 @@ app.get('/admin', (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log('AntiSplit Update + Users Server v2 rodando na porta ' + PORT);
+  console.log('AntiSplit Update + Users Server v3 rodando na porta ' + PORT);
   if (!ADMIN_TOKEN) console.log('AVISO: configure ADMIN_TOKEN nas variáveis de ambiente!');
 });
