@@ -1,4 +1,6 @@
-// AntiSplit Update + Users Server — v5 "KS Workplace"
+// AntiSplit Update + Users Server — v6 "Serviços Tech"
+// v6 = v5 inteiro (update, usuários, mensagens, KS Workplace, DMs)
+// + pedidos de Serviço Tech (ver seção 7).
 // Só para o AntiSplit Engine.
 // Funções:
 //   1. Update: GET /api/update/latest, GET /api/update/history, POST /api/admin/updates
@@ -20,6 +22,12 @@
 //      - GET  /api/admin/dms — ADM lista todas as DMs
 //      - POST /api/admin/dms/:id/reply — ADM responde (campo reply {text, createdAt}
 //        dentro da própria DM; o usuário vê a resposta no GET /api/dm)
+//   7. NOVO (v6) — Serviços Tech:
+//      - POST /api/service-requests — usuário pede um serviço (service, name, contact)
+//      - GET  /api/service-requests?deviceFingerprint=... — usuário vê SÓ os próprios pedidos
+//      - GET  /api/admin/service-requests — ADM lista todos os pedidos
+//      - POST /api/admin/service-requests/:id/status — ADM muda status e responde
+//      - DELETE /api/admin/service-requests/:id — ADM apaga o pedido
 //      - POST /api/admin/dms/:id/read — ADM marca como lida
 //      - DELETE /api/admin/dms/:id — ADM apaga a DM
 //
@@ -36,6 +44,9 @@
 // arquivos. As tabelas novas do v5 seguem o mesmo padrão:
 //   antisplit_posts (id TEXT PRIMARY KEY, data JSONB) — data/posts.json
 //   antisplit_dms   (id TEXT PRIMARY KEY, data JSONB) — data/dms.json
+// Tabela nova do v6, mesmo padrão:
+//   antisplit_service_requests (id TEXT PRIMARY KEY, data JSONB)
+//     — data/service-requests.json
 //
 // LIMITES (v5):
 //   texto: até 1000 caracteres | foto: até 1MB (após compressão no app)
@@ -77,7 +88,8 @@ const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const MESSAGES_FILE = path.join(DATA_DIR, 'messages.json');
 const POSTS_FILE = path.join(DATA_DIR, 'posts.json');
 const DMS_FILE = path.join(DATA_DIR, 'dms.json');
-const ALL_FILES = [USERS_FILE, UPDATES_FILE, MESSAGES_FILE, POSTS_FILE, DMS_FILE];
+const SERVICE_REQUESTS_FILE = path.join(DATA_DIR, 'service-requests.json');
+const ALL_FILES = [USERS_FILE, UPDATES_FILE, MESSAGES_FILE, POSTS_FILE, DMS_FILE, SERVICE_REQUESTS_FILE];
 
 function loadJson(file) {
   try {
@@ -105,6 +117,7 @@ function dbTableFor(file) {
   if (file === UPDATES_FILE) return 'antisplit_updates';
   if (file === POSTS_FILE) return 'antisplit_posts';
   if (file === DMS_FILE) return 'antisplit_dms';
+  if (file === SERVICE_REQUESTS_FILE) return 'antisplit_service_requests';
   return 'antisplit_messages';
 }
 function dbIdFor(file, item) {
@@ -120,6 +133,7 @@ async function dbInit() {
     await pool.query('CREATE TABLE IF NOT EXISTS antisplit_messages (id TEXT PRIMARY KEY, data JSONB NOT NULL)');
     await pool.query('CREATE TABLE IF NOT EXISTS antisplit_posts (id TEXT PRIMARY KEY, data JSONB NOT NULL)');
     await pool.query('CREATE TABLE IF NOT EXISTS antisplit_dms (id TEXT PRIMARY KEY, data JSONB NOT NULL)');
+    await pool.query('CREATE TABLE IF NOT EXISTS antisplit_service_requests (id TEXT PRIMARY KEY, data JSONB NOT NULL)');
     // Carrega do banco; se o banco estiver vazio e os arquivos tiverem
     // dados (primeira migração), sobe os arquivos para o banco.
     for (const file of ALL_FILES) {
@@ -174,6 +188,8 @@ function loadPosts() { return loadJson(POSTS_FILE); }
 function savePosts(list) { saveJson(POSTS_FILE, list); }
 function loadDms() { return loadJson(DMS_FILE); }
 function saveDms(list) { saveJson(DMS_FILE, list); }
+function loadServiceRequests() { return loadJson(SERVICE_REQUESTS_FILE); }
+function saveServiceRequests(list) { saveJson(SERVICE_REQUESTS_FILE, list); }
 
 // ===== MÍDIA (foto/voz em base64) — v5 =====
 // O app pode mandar a mídia como data URI ("data:image/jpeg;base64,...")
@@ -352,6 +368,27 @@ function publicDm(d) {
   };
 }
 
+// Pedido de serviço — o usuário vê os próprios pedidos com status e
+// resposta do ADM (adminReply); o ADM vê tudo, com deviceFingerprint.
+function publicServiceRequest(r) {
+  return {
+    id: r.id,
+    service: r.service || '',
+    price: r.price || '',
+    name: r.name || '',
+    contact: r.contact || '',
+    app: r.app || '',
+    details: r.details || '',
+    deviceFingerprint: r.deviceFingerprint || '',
+    status: r.status || 'novo',
+    adminReply: r.adminReply || '',
+    createdAt: r.createdAt || 0,
+    updatedAt: r.updatedAt || 0,
+  };
+}
+
+const SERVICE_STATUSES = ['novo', 'em_andamento', 'concluido', 'recusado'];
+
 function requireAdmin(req, res, next) {
   if (!ADMIN_TOKEN) {
     return res.status(500).json({ error: 'ADMIN_TOKEN não configurado no servidor' });
@@ -370,7 +407,7 @@ app.get('/', (req, res) => {
   res.json({
     status: 'ONLINE',
     app: 'antisplit-engine',
-    server: 'antisplit-update-users-server v5',
+    server: 'antisplit-update-users-server v6',
     database: pool ? 'postgres' : 'arquivos',
     users: users.length,
     online: users.filter(isOnline).length,
@@ -378,6 +415,8 @@ app.get('/', (req, res) => {
     updates: loadUpdates().length,
     posts: loadPosts().length,
     dms: loadDms().length,
+    serviceRequests: loadServiceRequests().length,
+    serviceRequestsPending: loadServiceRequests().filter(function (r) { return r.status === 'novo' || r.status === 'em_andamento'; }).length,
     latest: (latestPublished() || {}).versionName || null,
     timestamp: new Date().toISOString(),
   });
@@ -924,6 +963,114 @@ app.delete('/api/admin/dms/:id', requireAdmin, (req, res) => {
   res.json({ success: true, removed: publicDm(removed) });
 });
 
+
+// ===== SERVIÇOS TECH — pedidos de serviço (v6) =====
+// O usuário pede um serviço na tela Serviços Tech do app; o pedido chega
+// no ADM (aba Serviços Tech) e o Kazin responde mudando o status.
+// Status: "novo" | "em_andamento" | "concluido" | "recusado".
+
+// Pedir um serviço — POST /api/service-requests
+// body: { deviceFingerprint, service, price, name, contact, app, details }
+// service, name e contact são obrigatórios. Bloqueado = 403.
+app.post('/api/service-requests', (req, res) => {
+  try {
+    const b = req.body || {};
+    const fp = (b.deviceFingerprint || '').trim();
+    if (!fp) return res.status(400).json({ error: 'deviceFingerprint é obrigatório' });
+    const service = String(b.service || '').trim();
+    const name = String(b.name || '').trim();
+    const contact = String(b.contact || '').trim();
+    if (!service || !name || !contact) {
+      return res.status(400).json({ error: 'service, name e contact são obrigatórios' });
+    }
+    const user = loadUsers().find(u => u.deviceFingerprint === fp);
+    if (user && user.blocked) {
+      return res.status(403).json({ success: false, blocked: true, message: 'Usuário bloqueado pelo ADM' });
+    }
+    const list = loadServiceRequests();
+    const now = Date.now();
+    const r = {
+      id: crypto.randomUUID(),
+      service: service,
+      price: String(b.price || '').trim(),
+      name: name,
+      contact: contact,
+      app: String(b.app || '').trim().slice(0, 500),
+      details: String(b.details || '').trim().slice(0, 2000),
+      deviceFingerprint: fp,
+      status: 'novo',
+      adminReply: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+    list.push(r);
+    saveServiceRequests(list);
+    console.log('[SERVICO] ' + service + ' — ' + name + ' (' + contact + ')');
+    res.json({ success: true, request: { id: r.id, service: r.service, price: r.price, status: r.status, createdAt: r.createdAt } });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Usuário vê SÓ os próprios pedidos — GET /api/service-requests?deviceFingerprint=...
+// Mais recentes primeiro, com status e adminReply.
+app.get('/api/service-requests', (req, res) => {
+  const fp = (req.query.deviceFingerprint || '').trim();
+  if (!fp) return res.status(400).json({ error: 'deviceFingerprint é obrigatório' });
+  const list = loadServiceRequests()
+    .filter(r => r.deviceFingerprint === fp)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    .map(publicServiceRequest);
+  res.json({ success: true, total: list.length, requests: list });
+});
+
+// ADM: lista todos os pedidos — GET /api/admin/service-requests
+app.get('/api/admin/service-requests', requireAdmin, (req, res) => {
+  const list = loadServiceRequests()
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    .map(publicServiceRequest);
+  res.json({
+    success: true,
+    total: list.length,
+    pending: list.filter(r => r.status === 'novo' || r.status === 'em_andamento').length,
+    requests: list,
+  });
+});
+
+// ADM: muda status e responde — POST /api/admin/service-requests/:id/status
+// body: { status, adminReply? } — status só "novo"|"em_andamento"|"concluido"|"recusado"
+app.post('/api/admin/service-requests/:id/status', requireAdmin, (req, res) => {
+  try {
+    const b = req.body || {};
+    const status = String(b.status || '').trim();
+    if (SERVICE_STATUSES.indexOf(status) < 0) {
+      return res.status(400).json({ error: 'status inválido — use novo, em_andamento, concluido ou recusado' });
+    }
+    const list = loadServiceRequests();
+    const r = list.find(x => x.id === req.params.id);
+    if (!r) return res.status(404).json({ error: 'Pedido não encontrado' });
+    r.status = status;
+    if (typeof b.adminReply === 'string') r.adminReply = b.adminReply.trim().slice(0, 2000);
+    r.updatedAt = Date.now();
+    saveServiceRequests(list);
+    console.log('[SERVICO] ' + r.id + ' -> ' + status);
+    res.json({ success: true, request: publicServiceRequest(r) });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ADM: apaga um pedido — DELETE /api/admin/service-requests/:id
+app.delete('/api/admin/service-requests/:id', requireAdmin, (req, res) => {
+  const list = loadServiceRequests();
+  const idx = list.findIndex(x => x.id === req.params.id);
+  if (idx < 0) return res.status(404).json({ error: 'Pedido não encontrado' });
+  const removed = list.splice(idx, 1)[0];
+  saveServiceRequests(list);
+  console.log('[SERVICO] Pedido apagado: ' + removed.id);
+  res.json({ success: true, removed: publicServiceRequest(removed) });
+});
+
 // ===== PAINEL ADM WEB =====
 // O HTML do painel fica dentro do server.js para o deploy ser só 2 arquivos:
 // server.js + package.json. Abra /admin no navegador com o ADMIN_TOKEN.
@@ -983,7 +1130,7 @@ app.get('/admin', (req, res) => {
 // nenhuma mensagem/atualização se perder num restart.
 dbInit().catch(function (e) { console.error('[DB] dbInit falhou:', e.message); }).finally(function () {
   app.listen(PORT, () => {
-    console.log('AntiSplit Update + Users Server v5 (KS Workplace) rodando na porta ' + PORT);
+    console.log('AntiSplit Update + Users Server v6 (KS Workplace + Serviços Tech) rodando na porta ' + PORT);
     if (!ADMIN_TOKEN) console.log('AVISO: configure ADMIN_TOKEN nas variáveis de ambiente!');
     if (!pool) console.log('AVISO: sem DATABASE_URL, os dados somem num redeploy/restart (disco efêmero).');
   });
